@@ -12,9 +12,37 @@ interface ViewUserDetailsModalProps {
   userData: UserRowItem | null;
 }
 
+const ORGANIZATION_TYPE_LABELS: Record<string, string> = {
+  care_company: "Care Company",
+  care_home: "Care Home",
+  nursing_home: "Nursing Home",
+};
+
+// Shown first so admins can check the CQC registration before approving.
+const PRIORITY_KEYS = ["organizationType", "cqcRegistrationNumber"];
+
 const renderValue = (key: string, value: any) => {
   if (value === null || value === undefined || value === "") {
     return <span className="text-slate-400 font-normal">N/A</span>;
+  }
+
+  if (key === "organizationType") {
+    return <span className="text-slate-700">{ORGANIZATION_TYPE_LABELS[value] || String(value)}</span>;
+  }
+
+  if (key === "cqcRegistrationNumber") {
+    // Opens the official CQC register so the number can be checked.
+    return (
+      <a
+        href={`https://www.cqc.org.uk/search/all?query=${encodeURIComponent(String(value))}`}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-[#2C72A9] font-semibold hover:underline"
+        title="Check on the official CQC website"
+      >
+        {String(value)} ↗
+      </a>
+    );
   }
   
   if (typeof value === "boolean") {
@@ -83,6 +111,7 @@ const renderValue = (key: string, value: any) => {
 
 // Format camelCase keys to Title Case
 const formatKeyName = (key: string) => {
+  if (key === "cqcRegistrationNumber") return "CQC Registration Number";
   const result = key.replace(/([A-Z])/g, " $1");
   return result.charAt(0).toUpperCase() + result.slice(1);
 };
@@ -101,7 +130,13 @@ export default function ViewUserDetailsModal({
   let detailEntries: [string, any][] = [];
   
   if (details && typeof details === "object") {
-    detailEntries = Object.entries(details).filter(([key]) => !filterKeys.includes(key));
+    detailEntries = Object.entries(details)
+      .filter(([key]) => !filterKeys.includes(key))
+      .sort(([a], [b]) => {
+        const ia = PRIORITY_KEYS.indexOf(a);
+        const ib = PRIORITY_KEYS.indexOf(b);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      });
   }
 
   return (

@@ -59,7 +59,12 @@ export function DashboardSidebar() {
 
   const handleLogout = () => {
     setOpen(false);
-    signOut({ callbackUrl: "/" });
+    // After logout, go to the public website home page (not this dashboard).
+    const websiteUrl =
+      process.env.NEXT_PUBLIC_WEBSITE_URL || "https://www.thecaredirectory.co.uk";
+    signOut({ redirect: false }).finally(() => {
+      window.location.href = websiteUrl;
+    });
   };
 
   return (
