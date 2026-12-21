@@ -1,499 +1,403 @@
 "use client";
 
-import React, { useState, useMemo } from "react";
-import {
-  Search,
-  ChevronDown,
-  Eye,
-  ChevronLeft,
-  ChevronRight,
-  X,
-} from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSession } from "next-auth/react";
+import { toast } from "sonner";
+import { Search, Eye, ChevronLeft, ChevronRight, X, Check, Ban, Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
-// ==========================================
-// 1. DOMAIN TYPES & DATA DEFINITIONS
-// ==========================================
-export type UserRole = "Company" | "Agency" | "Supplier" | "Provider" | "Carer";
-export type ApprovalStatus = "Pending" | "Approved" | "Rejected";
-export type StatusFilterTab = "All" | "Approved" | "Rejected";
+const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8080/api/v1";
+const PAGE_SIZE = 10;
 
-export interface ApprovalRecord {
+/** Account types that need approval before they appear publicly. */
+const ROLES: { value: string; label: string }[] = [
+  { value: "", label: "All account types" },
+  { value: "care_company", label: "Care Company" },
+  { value: "agency", label: "Agency" },
+  { value: "supplier", label: "Supplier" },
+  { value: "service_provider", label: "Service Provider" },
+  { value: "carer", label: "Carer" },
+];
+const ROLE_LABEL = Object.fromEntries(ROLES.filter((r) => r.value).map((r) => [r.value, r.label]));
+
+const TABS: { value: string; label: string }[] = [
+  { value: "pending", label: "Pending" },
+  { value: "active", label: "Approved" },
+  { value: "rejected", label: "Rejected" },
+  { value: "suspended", label: "Suspended" },
+  { value: "", label: "All" },
+];
+const STATUS_LABEL: Record<string, string> = {
+  pending: "Pending",
+  active: "Approved",
+  rejected: "Rejected",
+  suspended: "Suspended",
+  deleted: "Deleted",
+};
+
+interface ProfileRow {
   id: string;
   name: string;
-  role: UserRole;
   email: string;
+  role: string;
+  status: string;
   location: string;
-  status: ApprovalStatus;
+  createdAt?: string;
 }
 
-export const initialApprovalData: ApprovalRecord[] = [
-  {
-    id: "1",
-    name: "Care First Limited",
-    role: "Company",
-    email: "tim.jennings@example.com",
-    location: "USA",
-    status: "Pending",
-  },
-  {
-    id: "2",
-    name: "Care First Limited",
-    role: "Agency",
-    email: "michelle.rivera@example.com",
-    location: "UK",
-    status: "Pending",
-  },
-  {
-    id: "3",
-    name: "Ralph Edwards",
-    role: "Supplier",
-    email: "curtis.weaver@example.com",
-    location: "France",
-    status: "Pending",
-  },
-  {
-    id: "4",
-    name: "Annette Black",
-    role: "Provider",
-    email: "kenzi.lawson@example.com",
-    location: "China",
-    status: "Pending",
-  },
-  {
-    id: "5",
-    name: "Marie Lee",
-    role: "Carer",
-    email: "michael.mitc@example.com",
-    location: "India",
-    status: "Pending",
-  },
+const statusBadge = (status: string) => {
+  switch (status) {
+    case "active":
+      return "border-emerald-200 bg-emerald-50 text-emerald-700";
+    case "rejected":
+    case "suspended":
+      return "border-red-200 bg-red-50 text-red-600";
+    default:
+      return "border-amber-200 bg-amber-50 text-amber-700";
+  }
+};
+
+/** Detail fields worth checking before approving, from the backing profile. */
+const DETAIL_FIELDS: [string, string][] = [
+  ["companyName", "Company name"],
+  ["name", "Name"],
+  ["organizationType", "Organisation type"],
+  ["cqcRegistrationNumber", "CQC number"],
+  ["registerNumber", "Registration number"],
+  ["bussinessResgistrationNumber", "Registration number"],
+  ["phone", "Phone"],
+  ["phoneNumber", "Phone"],
+  ["address", "Address"],
+  ["postCode", "Postcode"],
+  ["website", "Website"],
+  ["websiteLink", "Website"],
 ];
 
-const statusTabs: StatusFilterTab[] = ["All", "Approved", "Rejected"];
-const locationOptions = ["All Locations", "USA", "UK", "France", "China", "India"];
-const roleOptions: ("All Roles" | UserRole)[] = [
-  "All Roles",
-  "Company",
-  "Agency",
-  "Supplier",
-  "Provider",
-  "Carer",
-];
-const statusDropdownOptions = ["All Status", "Pending", "Approved", "Rejected"];
-
-// ==========================================
-// 2. MAIN COMPONENT (ENTERPRISE / PRODUCTION-READY)
-// ==========================================
 export default function ApprovalsTable() {
-  const [data, setData] = useState<ApprovalRecord[]>(initialApprovalData);
-  const [searchTerm, setSearchTerm] = useState("");
-  const [selectedTab, setSelectedTab] = useState<StatusFilterTab>("All");
-  const [selectedLocation, setSelectedLocation] = useState("All Locations");
-  const [selectedRole, setSelectedRole] = useState("All Roles");
-  const [selectedDropdownStatus, setSelectedDropdownStatus] = useState("All Status");
-  const [currentPage, setCurrentPage] = useState(1);
-  const [viewingRecord, setViewingRecord] = useState<ApprovalRecord | null>(null);
+  const { data: session } = useSession();
+  const token = session?.user?.accessToken || "";
+  const queryClient = useQueryClient();
 
-  // Status Mutation Handlers
-  const handleApprove = (id: string) => {
-    setData((prev) =>
-      prev.map((item) =>
-        item.id === id ? { ...item, status: "Approved" } : item
-      )
-    );
-  };
+  const [status, setStatus] = useState("pending");
+  const [role, setRole] = useState("");
+  const [searchInput, setSearchInput] = useState("");
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [viewing, setViewing] = useState<ProfileRow | null>(null);
 
-  const handleReject = (id: string) => {
-    setData((prev) =>
-      prev.map((item) =>
-        item.id === id ? { ...item, status: "Rejected" } : item
-      )
-    );
-  };
+  // Debounce search typing.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setSearch(searchInput.trim());
+      setPage(1);
+    }, 350);
+    return () => clearTimeout(t);
+  }, [searchInput]);
 
-  // Filter Pipeline
-  const filteredData = useMemo(() => {
-    return data.filter((item) => {
-      const matchesSearch =
-        item.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        item.email.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        item.location.toLowerCase().includes(searchTerm.toLowerCase());
+  const { data, isLoading, isError } = useQuery({
+    queryKey: ["approvals", status, role, search, page],
+    enabled: !!token,
+    queryFn: async () => {
+      const params = new URLSearchParams({ page: String(page), limit: String(PAGE_SIZE) });
+      if (status) params.set("status", status);
+      if (role) params.set("role", role);
+      if (search) params.set("search", search);
+      const res = await fetch(`${backendUrl}/profiles/admin/get-profiles?${params}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body?.message || "Failed to load approvals");
+      return body as { data: ProfileRow[]; meta: { page: number; limit: number; total: number } };
+    },
+  });
 
-      const matchesTab =
-        selectedTab === "All" ? true : item.status === selectedTab;
+  const rows = (data?.data || []).filter((r) => r.role !== "admin" && r.role !== "family");
+  const total = data?.meta?.total ?? 0;
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
-      const matchesLocation =
-        selectedLocation === "All Locations"
-          ? true
-          : item.location === selectedLocation;
+  const detail = useQuery({
+    queryKey: ["approval-detail", viewing?.id],
+    enabled: !!token && !!viewing,
+    queryFn: async () => {
+      const res = await fetch(`${backendUrl}/profiles/admin/get-profile/${viewing!.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body?.message || "Failed to load profile");
+      return body?.data as { user?: Record<string, any>; profile?: Record<string, any> };
+    },
+  });
 
-      const matchesRole =
-        selectedRole === "All Roles" ? true : item.role === selectedRole;
-
-      const matchesDropdownStatus =
-        selectedDropdownStatus === "All Status"
-          ? true
-          : item.status === selectedDropdownStatus;
-
-      return (
-        matchesSearch &&
-        matchesTab &&
-        matchesLocation &&
-        matchesRole &&
-        matchesDropdownStatus
+  const action = useMutation({
+    mutationFn: async ({ act, userId }: { act: "approve" | "reject" | "suspend" | "reactivate"; userId: string }) => {
+      const res = await fetch(`${backendUrl}/profiles/admin/${act}-profile`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ userId, reason: `${act} from admin approvals` }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body?.message || `Could not ${act} this account`);
+      return body;
+    },
+    onSuccess: (_d, v) => {
+      toast.success(
+        v.act === "approve" ? "Account approved" : v.act === "reject" ? "Account rejected" : `Account ${v.act}d`
       );
-    });
-  }, [
-    data,
-    searchTerm,
-    selectedTab,
-    selectedLocation,
-    selectedRole,
-    selectedDropdownStatus,
-  ]);
+      setViewing(null);
+      queryClient.invalidateQueries({ queryKey: ["approvals"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard-home"] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const actionsFor = (row: ProfileRow) => {
+    const busy = action.isPending && action.variables?.userId === row.id;
+    const btn = (act: "approve" | "reject" | "suspend" | "reactivate", label: string, tone: string, Icon: typeof Check) => (
+      <button
+        key={act}
+        type="button"
+        disabled={action.isPending}
+        onClick={() => action.mutate({ act, userId: row.id })}
+        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold disabled:opacity-50 ${tone}`}
+      >
+        {busy && action.variables?.act === act ? <Loader2 className="h-3 w-3 animate-spin" /> : <Icon className="h-3 w-3" />}
+        {label}
+      </button>
+    );
+    if (row.status === "pending")
+      return [
+        btn("approve", "Approve", "bg-emerald-600 text-white hover:bg-emerald-700", Check),
+        btn("reject", "Reject", "border border-red-200 text-red-600 hover:bg-red-50", X),
+      ];
+    if (row.status === "active") return [btn("suspend", "Suspend", "border border-red-200 text-red-600 hover:bg-red-50", Ban)];
+    if (row.status === "rejected" || row.status === "suspended")
+      return [btn("reactivate", "Approve", "bg-emerald-600 text-white hover:bg-emerald-700", Check)];
+    return [];
+  };
+
+  const formatValue = (v: unknown) =>
+    v === undefined || v === null || v === "" ? null : typeof v === "object" ? null : String(v);
 
   return (
-    <div className="w-full min-h-screen bg-[#F8FAFC] p-4 sm:p-6 md:p-8 font-sans text-slate-700">
-      <div className=" mx-auto space-y-6">
+    <div className="space-y-6 p-6">
+      <div>
+        <h1 className="text-xl font-bold text-slate-800">Approvals</h1>
+        <p className="text-xs text-slate-500">
+          New business and carer accounts waiting for review. Approved accounts appear in public search.
+        </p>
+      </div>
 
-        {/* Top Control Bar */}
-        <div className="flex flex-col lg:flex-row items-center justify-between gap-4">
-          
-          {/* Left Group: Search Bar & Status Filter Pills */}
-          <div className="flex flex-col sm:flex-row items-center gap-4 w-full lg:w-auto">
-            {/* Search Input Box */}
-            <div className="relative w-full sm:w-[320px]">
-              <Search className="w-4 h-4 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                placeholder="Search..."
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                className="w-full bg-white text-slate-700 placeholder-slate-400 pl-11 pr-4 py-2.5 rounded-lg text-sm border border-blue-200/90 outline-none focus:ring-2 focus:ring-[#2C72A9]/20 transition-all shadow-xs"
-              />
-            </div>
-
-            {/* Status Pills */}
-            <div className="flex items-center gap-1.5 self-start sm:self-auto">
-              {statusTabs.map((tab) => {
-                const isActive = selectedTab === tab;
-                return (
-                  <button
-                    key={tab}
-                    onClick={() => setSelectedTab(tab)}
-                    className={`text-xs px-4 py-1.5 rounded-full font-medium transition-all border ${
-                      isActive
-                        ? "bg-[#64A9D9] text-white border-[#64A9D9] shadow-xs"
-                        : "bg-transparent text-[#2C72A9] border-blue-200/90 hover:bg-blue-50/50"
-                    }`}
-                  >
-                    {tab}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Right Group: Dropdown Selects */}
-          <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto justify-start lg:justify-end">
-            {/* Location Select */}
-            <div className="relative min-w-[130px] flex-1 sm:flex-initial">
-              <select
-                value={selectedLocation}
-                onChange={(e) => setSelectedLocation(e.target.value)}
-                className="w-full bg-white border border-slate-200/90 rounded-lg px-4 py-2 text-xs font-normal text-[#2C72A9] outline-none appearance-none cursor-pointer pr-9 shadow-xs hover:border-slate-300 transition-colors"
-              >
-                {locationOptions.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt === "All Locations" ? "Location" : opt}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="w-3.5 h-3.5 text-[#2C72A9] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            </div>
-
-            {/* Role Select */}
-            <div className="relative min-w-[120px] flex-1 sm:flex-initial">
-              <select
-                value={selectedRole}
-                onChange={(e) => setSelectedRole(e.target.value)}
-                className="w-full bg-white border border-slate-200/90 rounded-lg px-4 py-2 text-xs font-normal text-[#2C72A9] outline-none appearance-none cursor-pointer pr-9 shadow-xs hover:border-slate-300 transition-colors"
-              >
-                {roleOptions.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt === "All Roles" ? "Role" : opt}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="w-3.5 h-3.5 text-[#2C72A9] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            </div>
-
-            {/* Status Select */}
-            <div className="relative min-w-[120px] flex-1 sm:flex-initial">
-              <select
-                value={selectedDropdownStatus}
-                onChange={(e) => setSelectedDropdownStatus(e.target.value)}
-                className="w-full bg-white border border-slate-200/90 rounded-lg px-4 py-2 text-xs font-normal text-[#2C72A9] outline-none appearance-none cursor-pointer pr-9 shadow-xs hover:border-slate-300 transition-colors"
-              >
-                {statusDropdownOptions.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt === "All Status" ? "Status" : opt}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="w-3.5 h-3.5 text-[#2C72A9] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            </div>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap gap-2">
+          {TABS.map((t) => (
+            <button
+              key={t.label}
+              type="button"
+              onClick={() => {
+                setStatus(t.value);
+                setPage(1);
+              }}
+              className={`rounded-full px-4 py-1.5 text-xs font-semibold transition-colors ${
+                status === t.value ? "bg-[#2B6CB0] text-white" : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <div className="flex flex-wrap gap-3">
+          <select
+            value={role}
+            onChange={(e) => {
+              setRole(e.target.value);
+              setPage(1);
+            }}
+            aria-label="Filter by account type"
+            className="h-10 rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-600"
+          >
+            {ROLES.map((r) => (
+              <option key={r.value} value={r.value}>
+                {r.label}
+              </option>
+            ))}
+          </select>
+          <div className="relative w-64">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Search name, email or location"
+              aria-label="Search accounts"
+              className="h-10 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-xs outline-none focus:border-[#2B6CB0]"
+            />
           </div>
         </div>
+      </div>
 
-        {/* Data Table */}
-        <div className="bg-white rounded-xl border border-slate-200/80 shadow-xs overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse min-w-[950px]">
-              {/* Solid Ocean Blue Header */}
-              <thead>
-                <tr className="bg-[#2B73A8] text-white text-xs font-medium">
-                  <th className="py-3.5 px-6 text-left w-[20%]">Name</th>
-                  <th className="py-3.5 px-6 text-center w-[16%]">Role</th>
-                  <th className="py-3.5 px-6 text-center w-[26%]">Email</th>
-                  <th className="py-3.5 px-6 text-center w-[14%]">Location</th>
-                  <th className="py-3.5 px-6 text-center w-[24%]">Action</th>
+      <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-[#2B6CB0] font-semibold text-white">
+              <tr>
+                <th className="px-5 py-3.5">Name</th>
+                <th className="px-5 py-3.5">Account type</th>
+                <th className="px-5 py-3.5">Location</th>
+                <th className="px-5 py-3.5">Joined</th>
+                <th className="px-5 py-3.5 text-center">Status</th>
+                <th className="px-5 py-3.5 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 text-slate-700">
+              {isLoading || !token ? (
+                <tr>
+                  <td colSpan={6} className="py-12 text-center text-slate-400">
+                    <Loader2 className="mx-auto h-5 w-5 animate-spin" />
+                  </td>
                 </tr>
-              </thead>
-
-              {/* Table Rows */}
-              <tbody className="divide-y divide-slate-100 text-xs">
-                {filteredData.length > 0 ? (
-                  filteredData.map((row) => (
-                    <tr
-                      key={row.id}
-                      className="hover:bg-slate-50/70 transition-colors"
-                    >
-                      {/* Name */}
-                      <td className="py-5 px-6 font-medium text-slate-800 text-left">
-                        {row.name}
-                      </td>
-
-                      {/* Role Pill */}
-                      <td className="py-5 px-6 text-center">
-                        <Badge
-                          variant="secondary"
-                          className="bg-[#DCEBF6] hover:bg-[#DCEBF6] text-[#2C72A9] font-medium text-xs px-3.5 py-1 rounded-md shadow-none border-none cursor-default"
+              ) : isError ? (
+                <tr>
+                  <td colSpan={6} className="py-12 text-center text-red-500">Could not load accounts.</td>
+                </tr>
+              ) : rows.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-12 text-center text-slate-400">
+                    {status === "pending" ? "Nothing waiting for approval." : "No accounts found."}
+                  </td>
+                </tr>
+              ) : (
+                rows.map((row) => (
+                  <tr key={row.id} className="hover:bg-slate-50/70">
+                    <td className="px-5 py-3.5">
+                      <div className="font-medium text-slate-800">{row.name || "—"}</div>
+                      <div className="text-[11px] text-slate-400">{row.email}</div>
+                    </td>
+                    <td className="px-5 py-3.5">{ROLE_LABEL[row.role] || row.role}</td>
+                    <td className="px-5 py-3.5 text-slate-500">{row.location || "—"}</td>
+                    <td className="px-5 py-3.5 text-slate-500">
+                      {row.createdAt ? new Date(row.createdAt).toLocaleDateString("en-GB") : "—"}
+                    </td>
+                    <td className="px-5 py-3.5 text-center">
+                      <Badge variant="outline" className={statusBadge(row.status)}>
+                        {STATUS_LABEL[row.status] || row.status}
+                      </Badge>
+                    </td>
+                    <td className="px-5 py-3.5">
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setViewing(row)}
+                          aria-label={`View ${row.name}`}
+                          className="p-1 text-slate-400 hover:text-[#2B6CB0]"
                         >
-                          {row.role}
-                        </Badge>
-                      </td>
-
-                      {/* Email */}
-                      <td className="py-5 px-6 text-slate-600 text-center font-normal">
-                        {row.email}
-                      </td>
-
-                      {/* Location */}
-                      <td className="py-5 px-6 text-slate-600 text-center font-normal">
-                        {row.location}
-                      </td>
-
-                      {/* Actions: View / Approve / Reject */}
-                      <td className="py-5 px-6 text-center">
-                        <div className="flex items-center justify-center gap-2.5">
-                          {/* Eye / View Action */}
-                          <button
-                            onClick={() => setViewingRecord(row)}
-                            title="View Details"
-                            className="text-[#B4925A] hover:text-[#937542] transition-colors p-1"
-                          >
-                            <Eye className="w-4 h-4" />
-                          </button>
-
-                          {/* Approve Button */}
-                          <Button
-                            onClick={() => handleApprove(row.id)}
-                            className="h-7 px-4 rounded-full bg-[#22C55E] hover:bg-[#16A34A] text-white text-xs font-medium shadow-none cursor-pointer transition-colors"
-                          >
-                            Approve
-                          </Button>
-
-                          {/* Reject Button */}
-                          <Button
-                            onClick={() => handleReject(row.id)}
-                            className="h-7 px-4 rounded-full bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-medium shadow-none cursor-pointer transition-colors"
-                          >
-                            Reject
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
-                ) : (
-                  <tr>
-                    <td
-                      colSpan={5}
-                      className="text-center py-10 text-slate-400 text-xs"
-                    >
-                      No records found matching filters.
+                          <Eye className="h-4 w-4" />
+                        </button>
+                        {actionsFor(row)}
+                      </div>
                     </td>
                   </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+                ))
+              )}
+            </tbody>
+          </table>
         </div>
-
-        {/* Bottom Pagination Footer */}
-        <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-1">
-          <p className="text-xs text-slate-400 font-normal">
-            Showing 1 to {filteredData.length} of 12 results
-          </p>
-
-          <div className="flex items-center gap-1.5">
-            {/* Prev Button */}
-            <button
-              onClick={() => setCurrentPage((prev) => Math.max(prev - 1, 1))}
-              className="w-7 h-7 flex items-center justify-center border border-slate-300 rounded text-slate-500 hover:bg-slate-50 text-xs transition-colors"
-            >
-              <ChevronLeft className="w-3.5 h-3.5" />
-            </button>
-
-            {/* Page 1 (Active) */}
-            <button
-              onClick={() => setCurrentPage(1)}
-              className={`w-7 h-7 flex items-center justify-center rounded text-xs font-medium transition-colors ${
-                currentPage === 1
-                  ? "bg-[#2B73A8] text-white border border-[#2B73A8]"
-                  : "border border-slate-300 text-slate-600 hover:bg-slate-50"
-              }`}
-            >
-              1
-            </button>
-
-            {/* Page 2 */}
-            <button
-              onClick={() => setCurrentPage(2)}
-              className={`w-7 h-7 flex items-center justify-center rounded text-xs font-medium transition-colors ${
-                currentPage === 2
-                  ? "bg-[#2B73A8] text-white border border-[#2B73A8]"
-                  : "border border-slate-300 text-slate-600 hover:bg-slate-50"
-              }`}
-            >
-              2
-            </button>
-
-            {/* Page 3 */}
-            <button
-              onClick={() => setCurrentPage(3)}
-              className={`w-7 h-7 flex items-center justify-center rounded text-xs font-medium transition-colors ${
-                currentPage === 3
-                  ? "bg-[#2B73A8] text-white border border-[#2B73A8]"
-                  : "border border-slate-300 text-slate-600 hover:bg-slate-50"
-              }`}
-            >
-              3
-            </button>
-
-            {/* Ellipsis */}
-            <span className="w-7 h-7 flex items-center justify-center border border-slate-300 rounded text-slate-400 text-xs">
-              ...
-            </span>
-
-            {/* Page 8 */}
-            <button
-              onClick={() => setCurrentPage(8)}
-              className={`w-7 h-7 flex items-center justify-center rounded text-xs font-medium transition-colors ${
-                currentPage === 8
-                  ? "bg-[#2B73A8] text-white border border-[#2B73A8]"
-                  : "border border-slate-300 text-slate-600 hover:bg-slate-50"
-              }`}
-            >
-              8
-            </button>
-
-            {/* Next Button */}
-            <button
-              onClick={() => setCurrentPage((prev) => prev + 1)}
-              className="w-7 h-7 flex items-center justify-center border border-slate-300 rounded text-slate-500 hover:bg-slate-50 text-xs transition-colors"
-            >
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-
-        {/* Quick View Modal */}
-        {viewingRecord && (
-          <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-xl shadow-xl w-full max-w-md p-6 border border-slate-100 animate-in fade-in zoom-in-95 duration-150">
-              <div className="flex items-center justify-between pb-4 border-b border-slate-100">
-                <h3 className="text-base font-bold text-slate-800">
-                  User Details
-                </h3>
-                <button
-                  onClick={() => setViewingRecord(null)}
-                  className="text-slate-400 hover:text-slate-600"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-
-              <div className="mt-4 space-y-3 text-xs">
-                <div className="flex justify-between py-1 border-b border-slate-100">
-                  <span className="text-slate-400 font-medium">Name:</span>
-                  <span className="text-slate-700 font-semibold">{viewingRecord.name}</span>
-                </div>
-                <div className="flex justify-between py-1 border-b border-slate-100">
-                  <span className="text-slate-400 font-medium">Role:</span>
-                  <span className="text-slate-700 font-semibold">{viewingRecord.role}</span>
-                </div>
-                <div className="flex justify-between py-1 border-b border-slate-100">
-                  <span className="text-slate-400 font-medium">Email:</span>
-                  <span className="text-slate-700 font-semibold">{viewingRecord.email}</span>
-                </div>
-                <div className="flex justify-between py-1 border-b border-slate-100">
-                  <span className="text-slate-400 font-medium">Location:</span>
-                  <span className="text-slate-700 font-semibold">{viewingRecord.location}</span>
-                </div>
-                <div className="flex justify-between py-1 items-center">
-                  <span className="text-slate-400 font-medium">Status:</span>
-                  <span
-                    className={`inline-block px-3 py-0.5 rounded-full text-[11px] font-medium ${
-                      viewingRecord.status === "Approved"
-                        ? "bg-green-100 text-green-700"
-                        : viewingRecord.status === "Rejected"
-                        ? "bg-red-100 text-red-700"
-                        : "bg-amber-100 text-amber-700"
-                    }`}
-                  >
-                    {viewingRecord.status}
-                  </span>
-                </div>
-              </div>
-
-              <div className="mt-6 flex justify-end gap-2">
-                <Button
-                  onClick={() => {
-                    handleApprove(viewingRecord.id);
-                    setViewingRecord(null);
-                  }}
-                  className="h-8 px-4 rounded-lg bg-[#22C55E] hover:bg-[#16A34A] text-white text-xs font-medium"
-                >
-                  Approve
-                </Button>
-                <Button
-                  onClick={() => {
-                    handleReject(viewingRecord.id);
-                    setViewingRecord(null);
-                  }}
-                  className="h-8 px-4 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-medium"
-                >
-                  Reject
-                </Button>
-              </div>
-            </div>
-          </div>
-        )}
-
       </div>
+
+      <div className="flex items-center justify-between text-xs text-slate-500">
+        <span>
+          {total} account{total === 1 ? "" : "s"}
+        </span>
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)} aria-label="Previous page">
+            <ChevronLeft className="h-4 w-4" />
+          </Button>
+          <span>
+            Page {page} of {pages}
+          </span>
+          <Button variant="outline" size="sm" disabled={page >= pages} onClick={() => setPage((p) => p + 1)} aria-label="Next page">
+            <ChevronRight className="h-4 w-4" />
+          </Button>
+        </div>
+      </div>
+
+      {viewing && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div role="dialog" aria-modal="true" className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-xl">
+            <div className="mb-4 flex items-start justify-between">
+              <div>
+                <h2 className="text-lg font-bold text-slate-800">{viewing.name || viewing.email}</h2>
+                <p className="text-xs text-slate-500">
+                  {ROLE_LABEL[viewing.role] || viewing.role} · {viewing.email}
+                </p>
+              </div>
+              <button type="button" onClick={() => setViewing(null)} aria-label="Close" className="text-slate-400 hover:text-slate-700">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            {detail.isLoading ? (
+              <Loader2 className="mx-auto my-6 h-5 w-5 animate-spin text-slate-400" />
+            ) : detail.isError ? (
+              <p className="text-sm text-red-500">Could not load profile details.</p>
+            ) : (
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+                {(() => {
+                  const profile = { ...(detail.data?.user || {}), ...(detail.data?.profile || {}) };
+                  const seen = new Set<string>();
+                  const rowsOut = DETAIL_FIELDS.flatMap(([key, label]) => {
+                    const value = formatValue(profile[key]);
+                    if (!value || seen.has(label)) return [];
+                    seen.add(label);
+                    return [
+                      <React.Fragment key={key}>
+                        <dt className="text-slate-500">{label}</dt>
+                        <dd className="break-words text-slate-800">
+                          {key === "cqcRegistrationNumber" ? (
+                            <a
+                              href={`https://www.cqc.org.uk/search/all?query=${encodeURIComponent(value)}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[#2B6CB0] underline"
+                            >
+                              {value} ↗
+                            </a>
+                          ) : (
+                            value
+                          )}
+                        </dd>
+                      </React.Fragment>,
+                    ];
+                  });
+                  return rowsOut.length ? rowsOut : <p className="col-span-2 text-slate-400">No profile details yet.</p>;
+                })()}
+              </dl>
+            )}
+            {!detail.isLoading && !detail.isError && (
+              <div className="mt-5">
+                <h3 className="mb-2 text-sm font-semibold text-slate-700">Documents</h3>
+                {(() => {
+                  const docs: { _id?: string; name: string; url: string; size?: number }[] =
+                    detail.data?.user?.verificationDocuments || [];
+                  if (!docs.length) return <p className="text-xs text-slate-400">No documents uploaded.</p>;
+                  return (
+                    <ul className="space-y-1.5">
+                      {docs.map((d, i) => (
+                        <li key={d._id || i} className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2 text-xs">
+                          <a href={d.url} target="_blank" rel="noopener noreferrer" className="truncate font-medium text-[#2B6CB0] underline">
+                            {d.name}
+                          </a>
+                          {d.size ? <span className="ml-3 shrink-0 text-slate-400">{Math.max(1, Math.round(d.size / 1024))} KB</span> : null}
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                })()}
+              </div>
+            )}
+            <div className="mt-6 flex justify-end gap-2">{actionsFor(viewing)}</div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
